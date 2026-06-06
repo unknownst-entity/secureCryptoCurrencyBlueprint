@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+/*
+    Wallace Secure Currency
+    BNB Chain / EVM compatible
+
+    Install:
+    npm install @openzeppelin/contracts
+
+    Main security idea:
+    - normal small transfers work normally
+    - suspicious wallets can be blocked or limited
+    - large transfers require delay
+    - very risky transfers require guardian signature
+    - admin powers are role-based and should be given to a multisig
+*/
+
+import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/extensions/ERC20Permit.sol";
+import "@openzeppelin/contracts/token/ERC20/extensions/ERC20Capped.sol";
+import "@openzeppelin/contracts/access/AccessControl.sol";
+import "@openzeppelin/contracts/utils/Pausable.sol";
+import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
+
+contract WallaceSecureCurrency is ERC20, ERC20Permit, ERC20Capped, AccessControl, Pausable {
+    using ECDSA for bytes32;
+
+    bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
+    bytes32 public constant SECURITY_ROLE = keccak256("SECURITY_ROLE");
+    bytes32 public constant FEE_MANAGER_ROLE = keccak256("FEE_MANAGER_ROLE");
+    bytes32 public constant ORACLE_ROLE = keccak256("ORACLE_ROLE");
+    bytes32 public constant TREASURY_ROLE = keccak256("TREASURY_ROLE");
+
+    uint256 public constant MAX_FEE_BPS = 500; // max 5%
+    uint256 public transferFeeBps = 0;
+
+    address public treasury;
+    address public guardianSigner;
+
+    uint256 public cooldownSeconds = 30;
+    uint256 public largeTransferThreshold;
+    uint256 public largeTransferDelay = 10 minutes;
+    uint256 public guardianRiskThreshold = 80;
+
+    mapping(address => bool) public blacklisted;
+    mapping(address => bool) public feeExempt;
+    mapping(address => uint256) public lastTransferAt;
+    mapping(address => uint8) public riskScore; // 0 safe, 100 dangerous
+
+    struct DelayedTransfer {
+        address from;
+        address to;
+        uint256 amount;
+        uint256 executeAfter;
+        bool executed;
+        bool cancelled;
+    }
+
+    uint256 public delayedTransferCount;
+    mapping(uint256 => DelayedTransfer) public delayedTransfers;
+
+    mapping(bytes32 => bool) public committedTransfers;
+
+    event BlacklistUpdated(address indexed wallet, bool status);
+    event RiskScoreUpdated(address indexed wallet, uint8 score);
+    event TransferFeeUpdated(uint256 feeBps);
+    event TreasuryUpdated(address treasury);
+    event GuardianUpdated(address guardian);
+    event DelayedTransferCreated(uint256 indexed id, address indexed from, address indexed to, uint256 amount, uint256 executeAfter);
+    event DelayedTransferExecuted(uint256 indexed id);
+    event DelayedTransferCancelled(uint256 indexed id);
+    event TransferCommitted(bytes32 indexed commitment);
+
+    constructor(
+        string memory name_,
+        string memory symbol_,
+        uint256 initialSupply_,
+        uint256 cap_,
+        address admin_,
+        address treasury_,
+        address guardianSigner_
+    )
+        ERC20(name_, symbol_)
+        ERC20Permit(name_)
+        ERC20Capped(cap_)
+    {
+        require(admin_ != address(0), "admin zero");
+        require(treasury_ != address(0), "treasury zero");
+        require(guardianSigner_ != address(0), "guardian zero");
+        require(initialSupply_ <= cap_, "supply exceeds cap");
+
+        treasury = treasury_;
+        guardianSigner = guardianSigner_;
+        largeTransferThreshold = initialSupply_ / 1000; // 0.1% of supply
+
+        _grantRole(DEFAULT_ADMIN_ROLE, admin_);
+        _grantRole(PAUSER_ROLE, admin_);
+        _grantRole(SECURITY_ROLE, admin_);
+        _grantRole(FEE_MANAGER_ROLE, admin_);
+        _grantRole(ORACLE_ROLE, admin_);
+        _grantRole(TREASURY_ROLE, admin_);
+
+        feeExempt[admin_] = true;
+        feeExempt[treasury_] = true;
+        feeExempt[address(this)] = true;
+
+        _mint(admin_, initialSupply_);
+    }
+
+    // -------------------------
+    // Admin security controls
+    // -------------------------
+
+    function pause() external onlyRole(PAUSER_ROLE) {
+        _pause();
+    }
+
+    function unpause() external onlyRole(PAUSER_ROLE) {
+        _unpause();
+    }
+
+    function setBlacklist(address wallet, bool status) external onlyRole(SECURITY_ROLE) {
+        blacklisted[wallet] = status;
+        emit BlacklistUpdated(wallet, status);
+    }
+
+    function setRiskScore(address wallet, uint8 score) external onlyRole(ORACLE_ROLE) {
+        require(score <= 100, "bad score");
+        riskScore[wallet] = score;
+        emit RiskScoreUpdated(wallet, score);
+    }
+
+    function setTransferFee(uint256 feeBps) external onlyRole(FEE_MANAGER_ROLE) {
+        require(feeBps <= MAX_FEE_BPS, "fee too high");
+        transferFeeBps = feeBps;
+        emit TransferFeeUpdated(feeBps);
+    }
+
+    function setFeeExempt(address wallet, bool status) external onlyRole(FEE_MANAGER_ROLE) {
+        feeExempt[wallet] = status;
+    }
+
+    function setTreasury(address newTreasury) external onlyRole(TREASURY_ROLE) {
+        require(newTreasury != address(0), "zero treasury");
+        treasury = newTreasury;
+        emit TreasuryUpdated(newTreasury);
+    }
+
+    function setGuardianSigner(address newGuardian) external onlyRole(SECURITY_ROLE) {
+        require(newGuardian != address(0), "zero guardian");
+        guardianSigner = newGuardian;
+        emit GuardianUpdated(newGuardian);
+    }
+
+    function setCooldown(uint256 seconds_) external onlyRole(SECURITY_ROLE) {
+        require(seconds_ <= 1 hours, "cooldown too long");
+        cooldownSeconds = seconds_;
+    }
+
+    function setLargeTransferRules(uint256 threshold, uint256 delaySeconds) external onlyRole(SECURITY_ROLE) {
+        require(delaySeconds <= 3 days, "delay too long");
+        largeTransferThreshold = threshold;
+        largeTransferDelay = delaySeconds;
+    }
+
+    // -------------------------
+    // Commit-reveal transfer
+    // -------------------------
+
+    function commitTransfer(bytes32 commitment) external whenNotPaused {
+        committedTransfers[commitment] = true;
+        emit TransferCommitted(commitment);
+    }
+
+    function revealAndTransfer(
+        address to,
+        uint256 amount,
+        bytes32 salt
+    ) external whenNotPaused returns (bool) {
+        bytes32 commitment = keccak256(
+            abi.encodePacked(msg.sender, to, amount, salt, address(this), block.chainid)
+        );
+
+        require(committedTransfers[commitment], "no commitment");
+
+        committedTransfers[commitment] = false;
+        _secureTransfer(msg.sender, to, amount, "");
+
+        return true;
+    }
+
+    // -------------------------
+    // Normal transfer overrides
+    // -------------------------
+
+    function transfer(address to, uint256 amount)
+        public
+        override
+        whenNotPaused
+        returns (bool)
+    {
+        _secureTransfer(msg.sender, to, amount, "");
+        return true;
+    }
+
+    function transferWithGuardian(
+        address to,
+        uint256 amount,
+        bytes calldata guardianSignature
+    )
+        external
+        whenNotPaused
+        returns (bool)
+    {
+        _secureTransfer(msg.sender, to, amount, guardianSignature);
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount)
+        public
+        override
+        whenNotPaused
+        returns (bool)
+    {
+        _spendAllowance(from, msg.sender, amount);
+        _secureTransfer(from, to, amount, "");
+        return true;
+    }
+
+    // -------------------------
+    // Delayed transfer system
+    // -------------------------
+
+    function requestLargeTransfer(address to, uint256 amount)
+        external
+        whenNotPaused
+        returns (uint256 id)
+    {
+        require(amount >= largeTransferThreshold, "not large");
+        _preTransferSecurityCheck(msg.sender, to, amount);
+
+        id = ++delayedTransferCount;
+
+        delayedTransfers[id] = DelayedTransfer({
+            from: msg.sender,
+            to: to,
+            amount: amount,
+            executeAfter: block.timestamp + largeTransferDelay,
+            executed: false,
+            cancelled: false
+        });
+
+        emit DelayedTransferCreated(id, msg.sender, to, amount, block.timestamp + largeTransferDelay);
+    }
+
+    function executeDelayedTransfer(uint256 id) external whenNotPaused {
+        DelayedTransfer storage d = delayedTransfers[id];
+
+        require(!d.executed, "already executed");
+        require(!d.cancelled, "cancelled");
+        require(block.timestamp >= d.executeAfter, "too early");
+
+        d.executed = true;
+        _secureTransfer(d.from, d.to, d.amount, "");
+
+        emit DelayedTransferExecuted(id);
+    }
+
+    function cancelDelayedTransfer(uint256 id) external {
+        DelayedTransfer storage d = delayedTransfers[id];
+
+        require(msg.sender == d.from || hasRole(SECURITY_ROLE, msg.sender), "not allowed");
+        require(!d.executed, "already executed");
+
+        d.cancelled = true;
+
+        emit DelayedTransferCancelled(id);
+    }
+
+    // -------------------------
+    // Internal security engine
+    // -------------------------
+
+    function _secureTransfer(
+        address from,
+        address to,
+        uint256 amount,
+        bytes memory guardianSignature
+    ) internal {
+        _preTransferSecurityCheck(from, to, amount);
+
+        if (riskScore[from] >= guardianRiskThreshold || riskScore[to] >= guardianRiskThreshold) {
+            _requireGuardianSignature(from, to, amount, guardianSignature);
+        }
+
+        if (amount >= largeTransferThreshold && msg.sender == from) {
+            revert("use delayed transfer");
+        }
+
+        lastTransferAt[from] = block.timestamp;
+
+        uint256 fee = 0;
+
+        if (!feeExempt[from] && !feeExempt[to] && transferFeeBps > 0) {
+            fee = (amount * transferFeeBps) / 10_000;
+        }
+
+        uint256 sendAmount = amount - fee;
+
+        if (fee > 0) {
+            super._update(from, treasury, fee);
+        }
+
+        super._update(from, to, sendAmount);
+    }
+
+    function _preTransferSecurityCheck(address from, address to, uint256 amount) internal view {
+        require(from != address(0), "from zero");
+        require(to != address(0), "to zero");
+        require(amount > 0, "zero amount");
+
+        require(!blacklisted[from], "sender blacklisted");
+        require(!blacklisted[to], "recipient blacklisted");
+
+        if (!feeExempt[from] && !feeExempt[to]) {
+            require(block.timestamp >= lastTransferAt[from] + cooldownSeconds, "cooldown active");
+        }
+    }
+
+    function _requireGuardianSignature(
+        address from,
+        address to,
+        uint256 amount,
+        bytes memory signature
+    ) internal view {
+        bytes32 digest = keccak256(
+            abi.encodePacked(
+                "WALLACE_GUARDIAN_TRANSFER",
+                from,
+                to,
+                amount,
+                address(this),
+                block.chainid
+            )
+        ).toEthSignedMessageHash();
+
+        address recovered = digest.recover(signature);
+
+        require(recovered == guardianSigner, "bad guardian signature");
+    }
+
+    // Required by ERC20Capped in OpenZeppelin v5-style token flow
+    function _update(address from, address to, uint256 value)
+        internal
+        override(ERC20, ERC20Capped)
+    {
+        super._update(from, to, value);
+    }
+}
